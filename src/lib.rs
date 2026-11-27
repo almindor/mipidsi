@@ -115,7 +115,7 @@ use embedded_hal::delay::DelayNs;
 use embedded_hal::digital::OutputPin;
 
 pub mod options;
-use interface::InterfacePixelFormat;
+use interface::{InterfacePixelFormat, StartPixelsError};
 use options::MemoryMapping;
 
 mod builder;
@@ -428,6 +428,89 @@ where
     }
 }
 
+impl<DI, M, RST> Display<DI, M, RST>
+where
+    DI: interface::NonBlockingInterface,
+    M: Model,
+    M::ColorFormat: InterfacePixelFormat<DI::Word>,
+    RST: OutputPin,
+{
+    ///
+    /// Starts to send raw pixel data to a rectangular region and returns before the transfer ends.
+    ///
+    /// This is the non-blocking variant of [`set_pixels_raw`](Self::set_pixels_raw). The
+    /// region, the pixel order and the encoding of the data are the same. The interface takes
+    /// ownership of `buffer` until the transfer ends. Use
+    /// [`set_pixels_raw_wait`](Self::set_pixels_raw_wait) to wait for the end of the transfer
+    /// and get the buffer back.
+    ///
+    /// If a transfer is running, the interface waits for its end before it sends the
+    /// commands for the new region. This function then returns the buffer of the previous
+    /// transfer, if [`set_pixels_raw_wait`](Self::set_pixels_raw_wait) did not already
+    /// return it. All other functions of the display also wait for the end of a running
+    /// transfer before they send data.
+    ///
+    /// If the transfer does not start, this function returns `buffer` in the error, so that
+    /// the buffer is not lost.
+    ///
+    /// Call [`set_pixels_raw_wait`](Self::set_pixels_raw_wait) before you drop or release the
+    /// display.
+    ///
+    /// <div class="warning">
+    ///
+    /// The end values of the X and Y coordinate ranges are inclusive, and no
+    /// bounds checking is performed on these values. Using out of range values
+    /// (e.g., passing `320` instead of `319` for a 320 pixel wide display) will
+    /// result in undefined behavior.
+    ///
+    /// </div>
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut display = mipidsi::_mock::new_mock_non_blocking_display();
+    /// // Two buffers of 10x10 pixels, RGB565 over an 8 bit interface: 2 bytes per pixel
+    /// let mut next: &'static mut [u8] = Box::leak(Box::new([0u8; 10 * 10 * 2]));
+    /// let mut spare: Option<&'static mut [u8]> = Some(Box::leak(Box::new([0u8; 10 * 10 * 2])));
+    ///
+    /// for y in (0..100).step_by(10) {
+    ///     // Write the pixel data of rows `y` to `y + 9` to `next` here.
+    ///     let previous = display.set_pixels_raw_start(0, y, 9, y + 9, next).unwrap();
+    ///     // The buffer of the previous transfer is free again. Fill it while `next` is on the bus.
+    ///     next = previous.or_else(|| spare.take()).unwrap();
+    /// }
+    ///
+    /// display.set_pixels_raw_wait().unwrap();
+    /// ```
+    pub fn set_pixels_raw_start(
+        &mut self,
+        sx: u16,
+        sy: u16,
+        ex: u16,
+        ey: u16,
+        buffer: DI::Buffer,
+    ) -> Result<Option<DI::Buffer>, StartPixelsError<DI::Error, DI::Buffer>> {
+        let commands = self
+            .set_address_window(sx, sy, ex, ey)
+            .and_then(|()| M::write_memory_start(&mut self.di));
+        if let Err(error) = commands {
+            return Err(StartPixelsError { error, buffer });
+        }
+
+        self.di.start_pixels(buffer)
+    }
+
+    ///
+    /// Waits for the end of the transfer started by
+    /// [`set_pixels_raw_start`](Self::set_pixels_raw_start) and returns its buffer.
+    ///
+    /// Returns `None` if the interface does not hold a buffer, for example if no transfer was
+    /// started since the last call.
+    pub fn set_pixels_raw_wait(&mut self) -> Result<Option<DI::Buffer>, DI::Error> {
+        self.di.wait_pixels()
+    }
+}
+
 /// Mock implementations of embedded-hal and interface traits.
 ///
 /// Do not use types in this module outside of doc tests.
@@ -438,13 +521,20 @@ pub mod _mock {
     use embedded_hal::{delay::DelayNs, digital, spi};
 
     use crate::{
-        interface::{Interface, InterfaceKind},
+        interface::{Interface, InterfaceKind, NonBlockingInterface, StartPixelsError},
         models::ILI9341Rgb565,
         Builder, Display, NoResetPin,
     };
 
     pub fn new_mock_display() -> Display<MockDisplayInterface, ILI9341Rgb565, NoResetPin> {
         Builder::new(ILI9341Rgb565, MockDisplayInterface)
+            .init(&mut MockDelay)
+            .unwrap()
+    }
+
+    pub fn new_mock_non_blocking_display(
+    ) -> Display<MockNonBlockingInterface, ILI9341Rgb565, NoResetPin> {
+        Builder::new(ILI9341Rgb565, MockNonBlockingInterface(None))
             .init(&mut MockDelay)
             .unwrap()
     }
@@ -511,6 +601,49 @@ pub mod _mock {
             _count: u32,
         ) -> Result<(), Self::Error> {
             Ok(())
+        }
+    }
+
+    pub struct MockNonBlockingInterface(Option<&'static mut [u8]>);
+
+    impl Interface for MockNonBlockingInterface {
+        type Word = u8;
+        type Error = Infallible;
+
+        const KIND: InterfaceKind = InterfaceKind::Serial4Line;
+
+        fn send_command(&mut self, _command: u8, _args: &[u8]) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn send_pixels<const N: usize>(
+            &mut self,
+            _pixels: impl IntoIterator<Item = [Self::Word; N]>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn send_repeated_pixel<const N: usize>(
+            &mut self,
+            _pixel: [Self::Word; N],
+            _count: u32,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    impl NonBlockingInterface for MockNonBlockingInterface {
+        type Buffer = &'static mut [u8];
+
+        fn start_pixels(
+            &mut self,
+            buffer: Self::Buffer,
+        ) -> Result<Option<Self::Buffer>, StartPixelsError<Self::Error, Self::Buffer>> {
+            Ok(self.0.replace(buffer))
+        }
+
+        fn wait_pixels(&mut self) -> Result<Option<Self::Buffer>, Self::Error> {
+            Ok(self.0.take())
         }
     }
 }
