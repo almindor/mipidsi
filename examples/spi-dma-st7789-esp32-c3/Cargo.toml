@@ -1,0 +1,25 @@
+[package]
+name = "spi_dma_st7789_esp32c3"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mipidsi = { path = "../../" }
+esp-hal = { version = "1.2", features = ["esp32c3", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32c3"] }
+esp-backtrace = { version = "0.20", features = [
+    "esp32c3",
+    "panic-handler",
+    "println",
+] }
+esp-println = { version = "0.18", features = ["esp32c3"] }
+
+[profile.dev]
+# The example renders pixels in a loop. Without optimization, rendering is too
+# slow to show the effect of the background transfers.
+opt-level = "s"
+
+[profile.release]
+debug = true
+
+[workspace]
