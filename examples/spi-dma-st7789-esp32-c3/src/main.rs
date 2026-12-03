@@ -32,7 +32,7 @@ use esp_hal::{
 use mipidsi::{
     interface::{Interface, InterfaceKind, NonBlockingInterface, StartPixelsError},
     models::ST7789,
-    Builder,
+    nb, Builder,
 };
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -48,7 +48,7 @@ const STRIP_SIZE: usize = WIDTH as usize * STRIP_ROWS as usize * 2;
 ///
 /// Commands and pixel data from `send_pixels` use blocking writes. Pixel data
 /// from `start_pixels` uses a DMA transfer, which continues after the function
-/// returns.
+/// returns. `wait_pixels` polls the state of the DMA transfer.
 struct DmaSpiInterface<'d> {
     /// The SPI driver, if no transfer is running.
     spi: Option<SpiDma<'d, Blocking>>,
@@ -145,14 +145,14 @@ impl NonBlockingInterface for DmaSpiInterface<'_> {
     fn start_pixels(
         &mut self,
         buffer: Self::Buffer,
-    ) -> Result<Option<Self::Buffer>, StartPixelsError<Self::Error, Self::Buffer>> {
+    ) -> Result<(), StartPixelsError<Self::Error, Self::Buffer>> {
         self.bus();
         let spi = self.spi.take().unwrap();
 
         match spi.write_buffer(buffer.len(), buffer) {
             Ok(transfer) => {
                 self.transfer = Some(transfer);
-                Ok(self.buffer.take())
+                Ok(())
             }
             Err((error, spi, buffer)) => {
                 self.spi = Some(spi);
@@ -161,7 +161,15 @@ impl NonBlockingInterface for DmaSpiInterface<'_> {
         }
     }
 
-    fn wait_pixels(&mut self) -> Result<Option<Self::Buffer>, Self::Error> {
+    fn wait_pixels(&mut self) -> nb::Result<Option<Self::Buffer>, Self::Error> {
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|transfer| !transfer.is_done())
+        {
+            return Err(nb::Error::WouldBlock);
+        }
+
         self.bus();
         Ok(self.buffer.take())
     }
@@ -204,14 +212,15 @@ fn main() -> ! {
             let mut buffer = next.take().unwrap();
             render_strip(buffer.as_mut_slice(), y, frame);
 
-            // Waits for the end of the previous transfer, sends the address
-            // window and starts the transfer of `buffer`.
-            let previous = display
+            // Waits for the end of the previous transfer and gets its buffer back.
+            next = nb::block!(display.set_pixels_raw_wait()).unwrap();
+            next = next.or_else(|| spare.take());
+
+            // Sends the address window and starts the transfer of `buffer`. The
+            // next strip is rendered into `next` while `buffer` is on the bus.
+            display
                 .set_pixels_raw_start(0, y, WIDTH - 1, y + STRIP_ROWS - 1, buffer)
                 .unwrap();
-
-            // The buffer of the previous transfer is free again.
-            next = previous.or_else(|| spare.take());
         }
 
         frame = frame.wrapping_add(1);

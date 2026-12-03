@@ -111,6 +111,9 @@ use dcs::SetAddressMode;
 
 pub mod interface;
 
+/// Re-export of the `nb` crate, which [`interface::NonBlockingInterface`] uses
+pub use nb;
+
 use embedded_hal::delay::DelayNs;
 use embedded_hal::digital::OutputPin;
 
@@ -441,14 +444,14 @@ where
     /// This is the non-blocking variant of [`set_pixels_raw`](Self::set_pixels_raw). The
     /// region, the pixel order and the encoding of the data are the same. The interface takes
     /// ownership of `buffer` until the transfer ends. Use
-    /// [`set_pixels_raw_wait`](Self::set_pixels_raw_wait) to wait for the end of the transfer
-    /// and get the buffer back.
+    /// [`set_pixels_raw_wait`](Self::set_pixels_raw_wait) to get the buffer back after the
+    /// end of the transfer.
     ///
-    /// If a transfer is running, the interface waits for its end before it sends the
-    /// commands for the new region. This function then returns the buffer of the previous
-    /// transfer, if [`set_pixels_raw_wait`](Self::set_pixels_raw_wait) did not already
-    /// return it. All other functions of the display also wait for the end of a running
-    /// transfer before they send data.
+    /// Call [`set_pixels_raw_wait`](Self::set_pixels_raw_wait) until it returns the buffer
+    /// before you call this function again. If a transfer is running, the interface blocks until
+    /// it ends before it sends the commands for the new region, and then drops the buffer of the
+    /// previous transfer. All other functions of the display also block until a running
+    /// transfer ends before they send data.
     ///
     /// If the transfer does not start, this function returns `buffer` in the error, so that
     /// the buffer is not lost.
@@ -470,17 +473,22 @@ where
     /// ```
     /// # let mut display = mipidsi::_mock::new_mock_non_blocking_display();
     /// // Two buffers of 10x10 pixels, RGB565 over an 8 bit interface: 2 bytes per pixel
-    /// let mut next: &'static mut [u8] = Box::leak(Box::new([0u8; 10 * 10 * 2]));
+    /// let mut next: Option<&'static mut [u8]> = Some(Box::leak(Box::new([0u8; 10 * 10 * 2])));
     /// let mut spare: Option<&'static mut [u8]> = Some(Box::leak(Box::new([0u8; 10 * 10 * 2])));
     ///
     /// for y in (0..100).step_by(10) {
-    ///     // Write the pixel data of rows `y` to `y + 9` to `next` here.
-    ///     let previous = display.set_pixels_raw_start(0, y, 9, y + 9, next).unwrap();
-    ///     // The buffer of the previous transfer is free again. Fill it while `next` is on the bus.
-    ///     next = previous.or_else(|| spare.take()).unwrap();
+    ///     let buffer = next.take().unwrap();
+    ///     // Write the pixel data of rows `y` to `y + 9` to `buffer` here.
+    ///
+    ///     // Wait for the end of the previous transfer and get its buffer back.
+    ///     next = mipidsi::nb::block!(display.set_pixels_raw_wait()).unwrap();
+    ///     next = next.or_else(|| spare.take());
+    ///
+    ///     // Send `buffer` while the next rows are written to `next`.
+    ///     display.set_pixels_raw_start(0, y, 9, y + 9, buffer).unwrap();
     /// }
     ///
-    /// display.set_pixels_raw_wait().unwrap();
+    /// mipidsi::nb::block!(display.set_pixels_raw_wait()).unwrap();
     /// ```
     pub fn set_pixels_raw_start(
         &mut self,
@@ -489,7 +497,7 @@ where
         ex: u16,
         ey: u16,
         buffer: DI::Buffer,
-    ) -> Result<Option<DI::Buffer>, StartPixelsError<DI::Error, DI::Buffer>> {
+    ) -> Result<(), StartPixelsError<DI::Error, DI::Buffer>> {
         let commands = self
             .set_address_window(sx, sy, ex, ey)
             .and_then(|()| M::write_memory_start(&mut self.di));
@@ -501,12 +509,15 @@ where
     }
 
     ///
-    /// Waits for the end of the transfer started by
-    /// [`set_pixels_raw_start`](Self::set_pixels_raw_start) and returns its buffer.
+    /// Returns the buffer of the transfer started by
+    /// [`set_pixels_raw_start`](Self::set_pixels_raw_start) after the transfer ends.
     ///
-    /// Returns `None` if the interface does not hold a buffer, for example if no transfer was
-    /// started since the last call.
-    pub fn set_pixels_raw_wait(&mut self) -> Result<Option<DI::Buffer>, DI::Error> {
+    /// This function does not block. It returns [`nb::Error::WouldBlock`] while the transfer
+    /// runs. Use [`nb::block!`] to wait for the end of the transfer.
+    ///
+    /// Returns `Ok(None)` if the interface does not hold a buffer, for example if no transfer
+    /// was started since the last call that returned a buffer.
+    pub fn set_pixels_raw_wait(&mut self) -> nb::Result<Option<DI::Buffer>, DI::Error> {
         self.di.wait_pixels()
     }
 }
@@ -638,11 +649,12 @@ pub mod _mock {
         fn start_pixels(
             &mut self,
             buffer: Self::Buffer,
-        ) -> Result<Option<Self::Buffer>, StartPixelsError<Self::Error, Self::Buffer>> {
-            Ok(self.0.replace(buffer))
+        ) -> Result<(), StartPixelsError<Self::Error, Self::Buffer>> {
+            self.0 = Some(buffer);
+            Ok(())
         }
 
-        fn wait_pixels(&mut self) -> Result<Option<Self::Buffer>, Self::Error> {
+        fn wait_pixels(&mut self) -> nb::Result<Option<Self::Buffer>, Self::Error> {
             Ok(self.0.take())
         }
     }

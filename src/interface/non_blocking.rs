@@ -7,25 +7,28 @@ use super::Interface;
 /// the next pixel data while the current pixel data is on the bus.
 ///
 /// The interface takes ownership of the buffer while the transfer runs, so the
-/// caller cannot change or free the data on the bus. The interface gives the
-/// buffer back after the transfer ends, from
-/// [`wait_pixels`](Self::wait_pixels) or from the next call to
-/// [`start_pixels`](Self::start_pixels).
+/// caller cannot change or free the data on the bus. After the transfer ends,
+/// [`wait_pixels`](Self::wait_pixels) gives the buffer back.
 ///
-/// Call [`wait_pixels`](Self::wait_pixels) before you drop or release the
-/// interface. If the interface is dropped while a transfer runs, the result
-/// depends on the implementation. For example, the transfer can stop before
-/// all the pixel data is sent.
+/// [`wait_pixels`](Self::wait_pixels) does not block. It returns
+/// [`nb::Error::WouldBlock`] while the transfer runs. Use [`nb::block!`] to wait
+/// for the end of the transfer.
+///
+/// Call [`wait_pixels`](Self::wait_pixels) until it returns the buffer before
+/// you start the next transfer, and before you drop or release the interface.
+/// If the interface is dropped while a transfer runs, the result depends on the
+/// implementation. For example, the transfer can stop before all the pixel data
+/// is sent.
 ///
 /// # Requirements for implementations
 ///
 /// All methods of [`Interface`] and [`start_pixels`](Self::start_pixels) must
-/// wait for the end of a running transfer before they use the bus. This makes
+/// block until a running transfer ends before they use the bus. This makes
 /// sure that a command is never sent during a pixel transfer.
 ///
-/// After such a wait, the interface keeps the buffer of the ended transfer until
-/// [`wait_pixels`](Self::wait_pixels) or [`start_pixels`](Self::start_pixels)
-/// returns it. The interface also keeps the buffer if the wait fails.
+/// After this internal wait, the interface keeps the buffer of the ended
+/// transfer until [`wait_pixels`](Self::wait_pixels) returns it. The interface
+/// also keeps the buffer if the internal wait fails.
 pub trait NonBlockingInterface: Interface {
     /// Buffer that contains the pixel data of one transfer
     ///
@@ -40,23 +43,26 @@ pub trait NonBlockingInterface: Interface {
     ///
     /// `WriteMemoryStart` must be sent before calling this function.
     ///
-    /// If a transfer is running, this function waits for its end before it
-    /// starts the new transfer. It returns the buffer of the previous transfer
-    /// if [`wait_pixels`](Self::wait_pixels) did not already return it.
+    /// If a transfer is running, this function blocks until it ends before it
+    /// starts the new transfer. If [`wait_pixels`](Self::wait_pixels) did not
+    /// return the buffer of the previous transfer, the interface drops that
+    /// buffer.
     ///
     /// If the new transfer does not start, this function returns `buffer` in the
-    /// error. The interface keeps the buffer of the previous transfer, and
-    /// [`wait_pixels`](Self::wait_pixels) returns it.
+    /// error. The interface keeps the buffer of the previous transfer, if it
+    /// holds one.
     fn start_pixels(
         &mut self,
         buffer: Self::Buffer,
-    ) -> Result<Option<Self::Buffer>, StartPixelsError<Self::Error, Self::Buffer>>;
+    ) -> Result<(), StartPixelsError<Self::Error, Self::Buffer>>;
 
-    /// Waits for the end of the running transfer and returns its buffer
+    /// Returns the buffer of the last transfer after the transfer ends
     ///
-    /// Returns `None` if the interface does not hold a buffer, for example if
-    /// no transfer was started since the last call.
-    fn wait_pixels(&mut self) -> Result<Option<Self::Buffer>, Self::Error>;
+    /// Returns [`nb::Error::WouldBlock`] while the transfer runs.
+    ///
+    /// Returns `Ok(None)` if the interface does not hold a buffer, for example if
+    /// no transfer was started since the last call that returned a buffer.
+    fn wait_pixels(&mut self) -> nb::Result<Option<Self::Buffer>, Self::Error>;
 }
 
 impl<T: NonBlockingInterface> NonBlockingInterface for &mut T {
@@ -65,11 +71,11 @@ impl<T: NonBlockingInterface> NonBlockingInterface for &mut T {
     fn start_pixels(
         &mut self,
         buffer: Self::Buffer,
-    ) -> Result<Option<Self::Buffer>, StartPixelsError<Self::Error, Self::Buffer>> {
+    ) -> Result<(), StartPixelsError<Self::Error, Self::Buffer>> {
         T::start_pixels(self, buffer)
     }
 
-    fn wait_pixels(&mut self) -> Result<Option<Self::Buffer>, Self::Error> {
+    fn wait_pixels(&mut self) -> nb::Result<Option<Self::Buffer>, Self::Error> {
         T::wait_pixels(self)
     }
 }

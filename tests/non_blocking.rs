@@ -3,7 +3,7 @@ use embedded_hal::delay::DelayNs;
 use mipidsi::{
     interface::{Interface, InterfaceKind, NonBlockingInterface, StartPixelsError},
     models::ST7789,
-    Builder,
+    nb, Builder,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,14 +16,20 @@ enum Event {
 
 /// Interface that simulates a background transfer.
 ///
-/// A started transfer stays "running" until the next use of the bus or a call
-/// to `wait_pixels`, which logs `Event::End`.
+/// A started transfer stays "running" until the next use of the bus or until
+/// `wait_pixels` was called `busy_polls` times, which logs `Event::End`.
 #[derive(Default)]
 struct MockInterface {
     log: Vec<Event>,
     running: bool,
     buffer: Option<Vec<u8>>,
     fail_commands: bool,
+    fail_start: bool,
+    /// Buffers that were not returned by `wait_pixels`.
+    dropped: Vec<Vec<u8>>,
+    /// Number of calls to `wait_pixels` that return `WouldBlock` after a start.
+    busy_polls: usize,
+    remaining_polls: usize,
 }
 
 impl MockInterface {
@@ -77,14 +83,25 @@ impl NonBlockingInterface for MockInterface {
     fn start_pixels(
         &mut self,
         buffer: Self::Buffer,
-    ) -> Result<Option<Self::Buffer>, StartPixelsError<Self::Error, Self::Buffer>> {
+    ) -> Result<(), StartPixelsError<Self::Error, Self::Buffer>> {
         self.end_transfer();
+        if self.fail_start {
+            return Err(StartPixelsError { error: (), buffer });
+        }
         self.log.push(Event::Start(buffer.clone()));
         self.running = true;
-        Ok(self.buffer.replace(buffer))
+        self.remaining_polls = self.busy_polls;
+        if let Some(previous) = self.buffer.replace(buffer) {
+            self.dropped.push(previous);
+        }
+        Ok(())
     }
 
-    fn wait_pixels(&mut self) -> Result<Option<Self::Buffer>, Self::Error> {
+    fn wait_pixels(&mut self) -> nb::Result<Option<Self::Buffer>, Self::Error> {
+        if self.running && self.remaining_polls > 0 {
+            self.remaining_polls -= 1;
+            return Err(nb::Error::WouldBlock);
+        }
         self.end_transfer();
         Ok(self.buffer.take())
     }
@@ -118,10 +135,9 @@ fn start_sends_address_window_then_starts_transfer() {
         let mut display = Builder::new(ST7789, &mut di).init(&mut NoDelay).unwrap();
         di_log_clear(&mut display);
 
-        let previous = display
+        display
             .set_pixels_raw_start(10, 20, 12, 21, vec![1; 12])
             .unwrap();
-        assert_eq!(previous, None);
     }
 
     let mut expected = address_window(10, 20, 12, 21).to_vec();
@@ -136,35 +152,58 @@ fn wait_returns_buffer_once() {
         .init(&mut NoDelay)
         .unwrap();
 
-    assert_eq!(display.set_pixels_raw_wait().unwrap(), None);
+    assert_eq!(display.set_pixels_raw_wait(), Ok(None));
 
     display
         .set_pixels_raw_start(0, 0, 0, 0, vec![1, 2])
         .unwrap();
-    assert_eq!(display.set_pixels_raw_wait().unwrap(), Some(vec![1, 2]));
-    assert_eq!(display.set_pixels_raw_wait().unwrap(), None);
+    assert_eq!(display.set_pixels_raw_wait(), Ok(Some(vec![1, 2])));
+    assert_eq!(display.set_pixels_raw_wait(), Ok(None));
 
     let (di, _, _) = display.release();
     assert_eq!(events_after_start(&di.log, &[1, 2]), [Event::End]);
 }
 
 #[test]
-fn double_buffering_returns_previous_buffer() {
-    let mut di = MockInterface::default();
+fn wait_does_not_block_while_transfer_runs() {
+    let mut di = MockInterface {
+        busy_polls: 2,
+        ..Default::default()
+    };
     {
         let mut display = Builder::new(ST7789, &mut di).init(&mut NoDelay).unwrap();
 
-        let first = display
+        display
+            .set_pixels_raw_start(0, 0, 0, 0, vec![1, 2])
+            .unwrap();
+        assert_eq!(display.set_pixels_raw_wait(), Err(nb::Error::WouldBlock));
+        assert_eq!(display.set_pixels_raw_wait(), Err(nb::Error::WouldBlock));
+        assert_eq!(display.set_pixels_raw_wait(), Ok(Some(vec![1, 2])));
+    }
+
+    assert_eq!(events_after_start(&di.log, &[1, 2]), [Event::End]);
+}
+
+#[test]
+fn double_buffering() {
+    let mut di = MockInterface {
+        busy_polls: 1,
+        ..Default::default()
+    };
+    {
+        let mut display = Builder::new(ST7789, &mut di).init(&mut NoDelay).unwrap();
+
+        display
             .set_pixels_raw_start(0, 0, 0, 0, vec![1, 1])
             .unwrap();
-        let second = display
+        let first = nb::block!(display.set_pixels_raw_wait()).unwrap();
+        display
             .set_pixels_raw_start(0, 1, 0, 1, vec![2, 2])
             .unwrap();
-        let last = display.set_pixels_raw_wait().unwrap();
+        let second = nb::block!(display.set_pixels_raw_wait()).unwrap();
 
-        assert_eq!(first, None);
-        assert_eq!(second, Some(vec![1, 1]));
-        assert_eq!(last, Some(vec![2, 2]));
+        assert_eq!(first, Some(vec![1, 1]));
+        assert_eq!(second, Some(vec![2, 2]));
     }
 
     // The first transfer ends before the address window of the second one is sent.
@@ -175,8 +214,37 @@ fn double_buffering_returns_previous_buffer() {
 }
 
 #[test]
-fn other_display_functions_wait_for_running_transfer() {
+fn start_without_wait_drops_previous_buffer() {
     let mut di = MockInterface::default();
+    {
+        let mut display = Builder::new(ST7789, &mut di).init(&mut NoDelay).unwrap();
+
+        display
+            .set_pixels_raw_start(0, 0, 0, 0, vec![1, 1])
+            .unwrap();
+        display
+            .set_pixels_raw_start(0, 1, 0, 1, vec![2, 2])
+            .unwrap();
+
+        assert_eq!(display.set_pixels_raw_wait(), Ok(Some(vec![2, 2])));
+        assert_eq!(display.set_pixels_raw_wait(), Ok(None));
+    }
+
+    assert_eq!(di.dropped, [vec![1, 1]]);
+
+    // The first transfer ends before the address window of the second one is sent.
+    let mut expected = vec![Event::End];
+    expected.extend(address_window(0, 1, 0, 1));
+    expected.extend([Event::Start(vec![2, 2]), Event::End]);
+    assert_eq!(events_after_start(&di.log, &[1, 1]), expected);
+}
+
+#[test]
+fn other_display_functions_wait_for_running_transfer() {
+    let mut di = MockInterface {
+        busy_polls: 1,
+        ..Default::default()
+    };
     {
         let mut display = Builder::new(ST7789, &mut di).init(&mut NoDelay).unwrap();
 
@@ -186,7 +254,7 @@ fn other_display_functions_wait_for_running_transfer() {
         display.clear(Rgb565::BLACK).unwrap();
 
         // `clear` waited for the transfer, but the buffer stays in the interface.
-        assert_eq!(display.set_pixels_raw_wait().unwrap(), Some(vec![3, 3]));
+        assert_eq!(display.set_pixels_raw_wait(), Ok(Some(vec![3, 3])));
     }
 
     let events = events_after_start(&di.log, &[3, 3]);
@@ -212,7 +280,28 @@ fn buffer_is_returned_if_commands_fail() {
     assert_eq!(error.buffer, vec![2, 2]);
 
     // The buffer of the previous transfer stays in the interface.
-    assert_eq!(display.set_pixels_raw_wait().unwrap(), Some(vec![1, 1]));
+    assert_eq!(display.set_pixels_raw_wait(), Ok(Some(vec![1, 1])));
+}
+
+#[test]
+fn buffer_is_returned_if_transfer_does_not_start() {
+    let mut display = Builder::new(ST7789, MockInterface::default())
+        .init(&mut NoDelay)
+        .unwrap();
+    display
+        .set_pixels_raw_start(0, 0, 0, 0, vec![1, 1])
+        .unwrap();
+
+    // SAFETY: only changes the behavior of the mock, no command is sent.
+    unsafe { display.dcs() }.fail_start = true;
+
+    let error = display
+        .set_pixels_raw_start(0, 1, 0, 1, vec![2, 2])
+        .unwrap_err();
+    assert_eq!(error.buffer, vec![2, 2]);
+
+    // The buffer of the previous transfer stays in the interface.
+    assert_eq!(display.set_pixels_raw_wait(), Ok(Some(vec![1, 1])));
 }
 
 #[test]
