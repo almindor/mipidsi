@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - added `NV3007` model support
 - added `Display::set_pixels_raw` to write pixel data that is already in the display's wire format, without color conversion
 - added `Interface::send_raw_pixels`, with a default implementation based on `send_pixels`; `SpiInterface` sends the data in a single write
+- added `NonBlockingInterface`, an extension of `Interface` that sends pixel data in the background, `Display::set_pixels_raw_start` and `Display::set_pixels_raw_wait` to use it, and `StartPixelsError`, which returns the buffer when a transfer does not start
+- added the `nb` dependency, re-exported as `mipidsi::nb`, for `NonBlockingInterface::wait_pixels`
 
 ## [v0.10.0] - 2026-02-17
 

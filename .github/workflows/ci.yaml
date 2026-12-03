@@ -62,6 +62,7 @@ jobs:
           - parallel_ili9341_rp_pico
           - spi-ili9486-esp32-c3
           - spi-st7789-rpi-zero-w
+          - spi-dma-st7789-esp32-c3
         include:
           - target: thumbv6m-none-eabi
             example: parallel_ili9341_rp_pico
@@ -69,6 +70,8 @@ jobs:
             example: spi-ili9486-esp32-c3
           - target: arm-unknown-linux-gnueabihf
             example: spi-st7789-rpi-zero-w
+          - target: riscv32imc-unknown-none-elf
+            example: spi-dma-st7789-esp32-c3
 
     steps:
       - uses: actions/checkout@v4
