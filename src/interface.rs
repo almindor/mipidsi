@@ -7,6 +7,9 @@ pub use spi::*;
 mod parallel;
 pub use parallel::*;
 
+mod non_blocking;
+pub use non_blocking::*;
+
 /// Command and pixel interface
 pub trait Interface {
     /// The native width of the interface
